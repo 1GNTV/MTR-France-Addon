@@ -1,0 +1,28 @@
+name: Sillon MTR France 2.0.1 Forge hotfix
+on:
+  push:
+    branches: [ "hotfix/sillon-mtrfrance-2.0.1" ]
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  hotfix:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: MTR-France-optimized-forge-1.20.1
+          run-id: 38070271696
+          github-token: ${{ github.token }}
+          path: optimized-reference
+      - name: Verify release bytecode and apply Sillon hotfix
+        run: python3 tools/sillon_hotfix.py --optimized-dir optimized-reference
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: MTR-France-2.0.1-Sillon-Forge-1.20.1
+          path: hotfix-output/
+          if-no-files-found: warn
