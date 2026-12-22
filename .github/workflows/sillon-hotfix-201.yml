@@ -61,10 +61,16 @@ jobs:
           with open(os.environ["GITHUB_OUTPUT"], "a") as out:
               print("jar=" + str(jars[0].resolve()), file=out)
           PY
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
       - name: Verify release bytecode and apply Sillon hotfix
         env:
           OLD_JAR: ${{ steps.old.outputs.jar || steps.rebuild.outputs.jar }}
-        run: python3 tools/sillon_hotfix.py --optimized-dir optimized-reference --old "$OLD_JAR"
+        run: |
+          java -version
+          python3 tools/sillon_hotfix.py --optimized-dir optimized-reference --old "$OLD_JAR"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
