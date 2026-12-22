@@ -9,7 +9,7 @@ permissions:
 jobs:
   hotfix:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 75
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
@@ -18,8 +18,53 @@ jobs:
           run-id: 38070271696
           github-token: ${{ github.token }}
           path: optimized-reference
+      - name: Retrieve pinned 2.0.0 reference
+        id: old
+        run: |
+          set +e
+          python3 tools/sillon_hotfix.py --prepare-old
+          status=$?
+          set -e
+          if [ "$status" -eq 42 ]; then
+            echo "rebuild=true" >> "$GITHUB_OUTPUT"
+          elif [ "$status" -eq 0 ]; then
+            echo "rebuild=false" >> "$GITHUB_OUTPUT"
+            echo "jar=official-downloads/mtrfranceaddon-forge-2.0.0+1.20.1.jar" >> "$GITHUB_OUTPUT"
+          else
+            exit "$status"
+          fi
+      - uses: actions/checkout@v4
+        if: steps.old.outputs.rebuild == 'true'
+        with:
+          ref: eaf2a8130ac31f12534480a567c9246f35c0463e
+          path: upstream-reference
+      - uses: actions/setup-java@v4
+        if: steps.old.outputs.rebuild == 'true'
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        if: steps.old.outputs.rebuild == 'true'
+      - name: Rebuild pinned unmodified upstream reference
+        id: rebuild
+        if: steps.old.outputs.rebuild == 'true'
+        working-directory: upstream-reference/legacy-forge
+        run: |
+          chmod +x gradlew
+          sed -i '/^org.gradle.java.home=/d' gradle.properties
+          ./gradlew build -Pminecraft_version=1.20.1 --stacktrace
+          python3 - <<'PY'
+          import pathlib, os
+          jars = [p for p in pathlib.Path("build/libs").glob("*.jar")
+                  if not any(x in p.name for x in ("-sources", "-javadoc", "-dev"))]
+          assert len(jars) == 1, jars
+          with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+              print("jar=" + str(jars[0].resolve()), file=out)
+          PY
       - name: Verify release bytecode and apply Sillon hotfix
-        run: python3 tools/sillon_hotfix.py --optimized-dir optimized-reference
+        env:
+          OLD_JAR: ${{ steps.old.outputs.jar || steps.rebuild.outputs.jar }}
+        run: python3 tools/sillon_hotfix.py --optimized-dir optimized-reference --old "$OLD_JAR"
       - uses: actions/upload-artifact@v4
         if: always()
         with:

@@ -4,15 +4,17 @@ import argparse
 import hashlib
 import json
 import pathlib
-import re
 import shutil
 import sys
 import urllib.parse
+import urllib.error
 import urllib.request
 import zipfile
 
 PROJECT = "YJct9p8I"
+OLD_ID = "eeQ1UZox"
 NEW_ID = "3r3eEopb"
+OLD_SHA1 = "b481a56b3817ee8eeaf28768920e9356eb9a1b86"
 PREFIX = "fr/mtrfra/"
 CONFIG = "mtrfranceaddon.mixins.json"
 REFMAP = "mtrfranceaddon.refmap.json"
@@ -36,37 +38,51 @@ def request(url):
     return urllib.request.urlopen(urllib.request.Request(
         url, headers={"User-Agent": "1GNTV/Sillon-MTR-France-hotfix/1.0 (GitHub CI)"}), timeout=120)
 
-def download_versions(folder):
-    query = urllib.parse.urlencode({"loaders": json.dumps(["forge"]),
-                                    "game_versions": json.dumps(["1.20.1"])})
-    with request(f"https://api.modrinth.com/v2/project/{PROJECT}/version?{query}") as response:
-        versions = json.load(response)
-    result = []
-    for version in ("2.0.0", "2.0.1"):
-        filename = f"mtrfranceaddon-forge-{version}+1.20.1.jar"
-        candidates = [(v, f) for v in versions for f in v["files"]
-                      if f["filename"].lower() == filename.lower()
-                      and v["project_id"] == PROJECT and "forge" in v["loaders"]
-                      and "1.20.1" in v["game_versions"]]
-        if not candidates and version == "2.0.0":
-            candidates = [(v, f) for v in versions for f in v["files"]
-                          if v["project_id"] == PROJECT and "forge" in v["loaders"]
-                          and "1.20.1" in v["game_versions"] and f.get("primary")
-                          and f["filename"].lower().endswith(".jar")
-                          and re.search(r"(?<![0-9.])2\.0\.0(?![0-9.])", v["version_number"])]
-        require(len(candidates) == 1, f"Expected exactly one official Forge {version} JAR; found {len(candidates)}")
-        v, entry = candidates[0]
-        if version == "2.0.1":
-            require(v["id"] == NEW_ID, "Unexpected 2.0.1 version ID")
-        require(urllib.parse.urlparse(entry["url"]).hostname == "cdn.modrinth.com", "Unexpected download host")
-        dest = folder / filename
+class OldReleaseUnavailable(RuntimeError):
+    pass
+
+def download_version(folder, version):
+    version_id = OLD_ID if version == "2.0.0" else NEW_ID
+    filename = f"mtrfranceaddon-forge-{version}+1.20.1.jar"
+    dest = folder / filename
+    url = f"https://api.modrinth.com/v2/version/{version_id}"
+    try:
+        with request(url) as response:
+            v = json.load(response)
+    except urllib.error.HTTPError as error:
+        if version != "2.0.0" or error.code not in (404, 410):
+            raise
+        # Older releases can disappear from API listings. Only the original
+        # Modrinth CDN, pinned version and archived file hash are accepted.
+        entry = {"url": f"https://cdn.modrinth.com/data/{PROJECT}/versions/{version_id}/{urllib.parse.quote(filename)}",
+                 "hashes": {"sha1": OLD_SHA1}}
+    else:
+        require(v["id"] == version_id and v["project_id"] == PROJECT
+                and "forge" in v["loaders"] and "1.20.1" in v["game_versions"],
+                f"Wrong Modrinth release: {version_id}")
+        candidates = [f for f in v["files"] if f["filename"].lower() == filename.lower()]
+        require(len(candidates) == 1, f"Expected exactly one {filename}, found {len(candidates)}")
+        entry = candidates[0]
+    require(urllib.parse.urlparse(entry["url"]).hostname == "cdn.modrinth.com", "Unexpected download host")
+    try:
         with request(entry["url"]) as response, dest.open("wb") as file:
+            require(urllib.parse.urlparse(response.geturl()).hostname == "cdn.modrinth.com",
+                    "Unexpected CDN redirect")
             shutil.copyfileobj(response, file)
-        digest = hashlib.file_digest(dest.open("rb"), "sha512").hexdigest()
-        require(digest == entry["hashes"]["sha512"], f"Checksum mismatch: {filename}")
-        print(f"Verified official {version}: {v['id']} SHA512 {digest}", flush=True)
-        result.append(dest)
-    return result
+    except urllib.error.HTTPError as error:
+        dest.unlink(missing_ok=True)
+        if version == "2.0.0" and error.code in (403, 404, 410):
+            raise OldReleaseUnavailable("Original 2.0.0 JAR unavailable on Modrinth CDN") from error
+        raise
+    algorithm = "sha512" if "sha512" in entry["hashes"] else "sha1"
+    with dest.open("rb") as file:
+        digest = hashlib.file_digest(file, algorithm).hexdigest()
+    require(digest == entry["hashes"][algorithm], f"Checksum mismatch: {filename}")
+    if version == "2.0.0":
+        with dest.open("rb") as file:
+            require(hashlib.file_digest(file, "sha1").hexdigest() == OLD_SHA1, "Archived 2.0.0 checksum mismatch")
+    print(f"Verified official {version}: {version_id} {algorithm} {digest}", flush=True)
+    return dest
 
 def files(z):
     names = [i.filename for i in z.infolist() if not i.is_dir()]
@@ -169,19 +185,25 @@ def build(old_path, new_path, patch_path, out, report_path):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--optimized-dir", type=pathlib.Path, required=True)
+    parser.add_argument("--optimized-dir", type=pathlib.Path)
+    parser.add_argument("--prepare-old", action="store_true")
     parser.add_argument("--out-dir", type=pathlib.Path, default=pathlib.Path("hotfix-output"))
     parser.add_argument("--old", type=pathlib.Path)
     parser.add_argument("--new", type=pathlib.Path)
     args = parser.parse_args()
     args.out_dir.mkdir(parents=True, exist_ok=True)
-    require(bool(args.old) == bool(args.new), "Provide both official JARs or neither")
-    if args.old:
-        old, new = args.old, args.new
-    else:
-        downloads = args.out_dir.parent / "official-downloads"
-        downloads.mkdir(exist_ok=True)
-        old, new = download_versions(downloads)
+    downloads = args.out_dir.parent / "official-downloads"
+    downloads.mkdir(exist_ok=True)
+    if args.prepare_old:
+        try:
+            download_version(downloads, "2.0.0")
+        except OldReleaseUnavailable as error:
+            print(error, file=sys.stderr)
+            sys.exit(42)
+        return
+    require(args.optimized_dir is not None, "--optimized-dir is required")
+    old = args.old or download_version(downloads, "2.0.0")
+    new = args.new or download_version(downloads, "2.0.1")
     jars = []
     for p in args.optimized_dir.rglob("*.jar"):
         if any(s in p.name for s in ("-sources", "-javadoc", "-dev")):
