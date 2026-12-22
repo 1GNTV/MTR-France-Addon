@@ -6,6 +6,7 @@ import json
 import pathlib
 import shutil
 import sys
+import subprocess
 import urllib.parse
 import urllib.error
 import urllib.request
@@ -135,6 +136,22 @@ def build(old_path, new_path, patch_path, out, report_path):
                   "optimized_added_classes": sorted(pc-oc),
                   "optimized_removed_classes": sorted(oc-pc)}
         report_path.write_text(json.dumps(report, indent=2))
+        # Save only code and mixin metadata for a targeted port if the
+        # official release is not a resource-only update.
+        if any(report[k] for k in ("official_removed_classes", "official_added_classes", "official_changed_classes")):
+            with zipfile.ZipFile(report_path.parent / "port-inputs.zip", "w", zipfile.ZIP_DEFLATED) as diagnostic:
+                for label, archive, names in (("old", old, on), ("new", new, nn), ("optimized", patch, pn)):
+                    for name in sorted(names):
+                        if (name.startswith(PREFIX) and name.endswith(".class")) or name in (CONFIG, REFMAP, "META-INF/MANIFEST.MF", "META-INF/mods.toml"):
+                            diagnostic.writestr(label + "/" + name, archive.read(name))
+                    javap = shutil.which("javap")
+                    if javap:
+                        class_names = [n[:-6].replace("/", ".") for n in sorted(classes(names))
+                                       if n.startswith(PREFIX)]
+                        proc = subprocess.run([javap, "-p", "-c", "-s", "-classpath", str(archive.filename), *class_names],
+                                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT, check=False)
+                        diagnostic.writestr(label + "/javap.txt", proc.stdout)
+
         require(not any(report[k] for k in ("official_removed_classes", "official_added_classes", "official_changed_classes")),
                 "Official Java bytecode changed; manual source-level port required. See comparison.json.")
         require(normalized_config(old) == normalized_config(new) == normalized_config(patch),
